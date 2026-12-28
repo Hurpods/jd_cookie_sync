@@ -2,242 +2,144 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Project Overview
+Personal project `Hurpods/jd_cookie_sync`: **Stash-only** scripts that intercept JD (京东) app traffic and push the
+captured cookie into a Qinglong (青龙) panel as a `JD_COOKIE` env var. Surge / Quantumult X / Loon support was removed in
+2.0 — do not reintroduce other clients' adapters, modules, snippets, or `$prefs` / `surge://` instructions.
 
-This is a personal fork (`Hurpods/jd_surge`) of a proxy automation project for Surge / Quantumult X / Stash. It captures JingDong (JD.com) cookies from the JD mobile app and syncs them to a Qinglong (青龙) automation panel. The project consists of:
+## Deployment
 
-- **jd_cookie_sync.js**: Main script that intercepts JD API requests, extracts cookies, and syncs to Qinglong
-- **config_helper.js**: Configuration check utility
-- **jd_cookie_sync.sgmodule**: Surge module configuration for cookie interception
-- **config_panel.sgmodule**: Optional Surge panel UI for configuration management
-- **jd_cookie_sync.stoverride**: Stash YAML override (arguments form + MITM + script binding)
+Consumers install by raw GitHub URL from `main`:
 
-## Architecture
-
-### Core Workflow
-
-1. **Cookie Capture**: The proxy client intercepts JD API requests (via MITM) matching `^https?://api\.m\.jd\.com/client\.action` (path only — `functionId` moved into the POST body in 2026-09)
-2. **Cookie Extraction**: Extract `pt_key` and `pt_pin` from Cookie header
-3. **Cache Management**: Every valid capture is stored as `jd_cookie_latest_{ptPin}`. JD rotates `pt_key` during startup, so the sync waits `SYNC_SETTLE_MS` (1.5s) and syncs the latest stored value; a capture arriving during the sync triggers one more round. If the latest equals `jd_cookie_cache_{ptPin}`, log `-> Cookie 未变化` and exit without contacting Qinglong.
-4. **Qinglong Sync**: Authenticate with Qinglong API → Query existing env vars → Add the new `JD_COOKIE` → Enable it (`PUT /open/envs/enable`) → Delete stale duplicates
-5. **Multi-Account Support**: Multiple JD accounts identified by `pt_pin`, all stored as `JD_COOKIE` (not numbered)
-
-### Key Components
-
-#### Surge Environment Adapter (`Env` class)
-- Provides unified interface for Surge's native APIs
-- Wraps `$httpClient`, `$notification`, `$persistentStore`
-- Used by both main script and config helper
-
-#### Configuration Management
-- **Storage**: Uses the proxy client's `$persistentStore` for persistence
-- **Keys**: `ql_url`, `ql_client_id`, `ql_client_secret`, `jd_strip_app_open`
-- **Cache Keys**: `jd_cookie_cache_{ptPin}`, `jd_cookie_latest_{ptPin}`, `jd_cookie_syncing_{ptPin}`
-
-#### Stash Adaptation
-
-Stash treats overrides as YAML (`.stoverride`), not Surge's INI-style sections:
-
-- Config is declared with `arguments-version: 1` + `arguments` in `jd_cookie_sync.stoverride`; values are injected as a JSON string through `http.script[].argument` (`${args.name|json}`).
-- `getConfig()` prefers `$argument` values and mirrors them into `$persistentStore`, so `config_helper.js` can reuse them. Surge/QX never set `$argument` for the main script, so their path is unchanged.
-- Qinglong envs are enabled via `PUT /open/envs/enable` with a numeric ID array after adding; order is add → enable → delete old.
-- The trigger regex must stay identical across the sgmodule, snippet, and stoverride files.
-
-#### Qinglong API Integration
-- **Auth**: `/open/auth/token` with client credentials
-- **Query**: `/open/envs?searchValue=JD_COOKIE` to find existing cookies
-- **Update**: Add the new env, enable it, then delete old duplicates (add → enable → delete)
-- **Add**: POST to `/open/envs` with array of env objects; response `data` contains the created env(s) with `id`
-- **Enable**: PUT `/open/envs/enable` with an integer ID array (same shape as DELETE)
-
-### Important Design Decisions
-
-1. **Unified Cookie Naming**: All accounts use `JD_COOKIE` (not `JD_COOKIE_2`, `JD_COOKIE_3`). Script finds duplicates by matching `pt_pin` in values
-2. **Update Strategy**: Updates are ADD → ENABLE → DELETE so the account always has an enabled cookie and old rows are cleaned up
-3. **Duplicate Handling**: Script detects and removes all duplicate entries for same `pt_pin` before adding updated cookie
-
-## Configuration
-
-### Configuration via Script Editor
-
-Set configuration in Surge → Tools → Scripts → Editor:
-
-```javascript
-// Set Qinglong credentials
-$persistentStore.write('http://192.168.1.100:5700', 'ql_url');
-$persistentStore.write('your_client_id', 'ql_client_id');
-$persistentStore.write('your_client_secret', 'ql_client_secret');
-
-$done()
+```
+https://raw.githubusercontent.com/Hurpods/jd_cookie_sync/main/<file>
 ```
 
-Clear configuration:
+A push to `main` reaches the installed override on its next refresh (`script-providers[].interval`). There is no staging
+branch or release tag.
 
-```javascript
-$persistentStore.write('', 'ql_url');
-$persistentStore.write('', 'ql_client_id');
-$persistentStore.write('', 'ql_client_secret');
+## Files and how they load
 
-$done()
-```
+| File | Role |
+|---|---|
+| `jd_cookie_sync.js` | Main script. Bound by `http.script[]` as a `request` script on every matching JD API call. Reads `$request.headers` only (`require-body: false`). |
+| `jd_cookie_sync.stoverride` | The only client config: `arguments` form, `http.mitm`, `http.script`, `script-providers`. |
+| `assets/jd-logo.jpg` | Override icon. |
 
-### Debugging
+Scripts are standalone: **no imports, no modules, no bundler**. `jd_cookie_sync.js` is the only script and ends with a
+small readable `createStashEnv()` adapter (persistent store / notification / `$done`). The vendored multi-client minified
+`Env()` blob is gone — do not paste one back.
 
-Each request prints exactly one result line. Look for:
-- `-> Cookie 未变化` - Unchanged cookie skipped without contacting Qinglong
-- `-> Cookie 同步成功` - New cookie written and enabled
-- `-> Cookie 无需更新` - Qinglong already had the same value
-- `-> Cookie 值已存在` - Qinglong rejected the value as a duplicate
-- `-> Cookie 同步失败: ...` - Qinglong/API failure
-- `-> pt_key or pt_pin not found` / `-> Guest cookie detected` - Skipped request
+## Gotchas that cost time
 
-## Code Conventions
+**`$httpClient` timeout is in SECONDS and defaults to 5.** A JS-side `Promise.race` alone cannot extend it: the request
+option `timeout: QINGLONG_TIMEOUT_SECONDS` (30) must be passed to `$httpClient`. The JS timer
+(`QINGLONG_TIMEOUT_SECONDS + REQUEST_TIMEOUT_GRACE_SECONDS` = 35s) is only a fallback against a lost callback.
 
-### Logging
-- Use emoji prefixes for log categorization: ✅ (success), ❌ (error), ⚠️ (warning), 🔄 (processing), 🔍 (debug)
-- All logs go through `$.log()` method
-- Structure: `$.log(\`emoji message: details\`)`
+**Timeout budgets must nest.** Script execution timeout is `http.script[].timeout: 120` in the override. A full sync is up
+to 5 serial round-trips (token → query → add → enable → delete) plus the `SYNC_SETTLE_MS` (1.5s) startup-merge wait, and a
+capture arriving mid-sync can trigger one more round. The pathological worst case exceeds 120s and Stash kills the
+script — acceptable, because the sync order leaves Qinglong consistent and the cache is written only on success, so the
+next capture retries. `SYNC_LOCK_TTL` (180s) must stay **greater** than the script timeout, otherwise a second run can
+steal the lock from a still-running one.
 
-### Async Patterns
-- All HTTP operations use Promises wrapped around Surge's callback-based `$httpClient`
-- Main execution in async IIFE: `(async () => { ... })();`
-- Always end with `$done({})` to signal completion
+**Stash overrides are YAML, not Surge INI.** `jd_cookie_sync.stoverride` uses `http.mitm`, `http.script`, and
+`script-providers`. The script `name` (`jd_cookie_sync`) must match the `script-providers` key; that key is the script
+cache identity in Stash. Do not paste `[Script]` / `[MITM]` sections into this file.
 
-### Error Handling
-- Try-catch blocks around all API calls
-- Graceful degradation: return `{ success: false, message: error }` objects
-- User notifications via `$.msg()` for important errors
+**The trigger regex now lives in exactly one file**: `match: '^https?://api\.m\.jd\.com/client\.action'` in the override.
+Do not put a `functionId=` allowlist back into it. JD moved `functionId` out of the URL query string and into the POST
+request body before 2026-09; the URL is now bare `/client.action?`. With a functionId allowlist the rule matched **zero**
+requests and Stash reports no error — it just looks like "nothing is being captured". The script filters on
+`User-Agent` + `Cookie` instead.
 
-### Configuration Validation
-- Always validate config completeness before API calls
-- Check URL format (must start with `http://` or `https://`)
-- Strip trailing slashes from URLs
+**Stash config arrives via `$argument`, not the store.** The override declares an `arguments` form and injects a JSON
+string through `http.script[].argument`. `readArgumentConfig()` parses it; `getConfig()` prefers argument values over
+`$persistentStore` and mirrors them back into the store, so a missing or unparsable `$argument` falls back to the last
+known values. Keep the JSON key names (`qlUrl`, `clientId`, `clientSecret`, `stripAppOpen`) in sync with the script. Never
+log the raw `$argument` — it contains the client secret. `$persistentStore.read` returns `undefined` for missing keys;
+`createStashEnv().getval()` normalises that to `''`.
 
-## Important Constraints
+**The response body comes from the callback's third argument.** `$httpClient` calls back with `(error, response, data)`;
+`response` carries only `status` / `headers`. `httpRequest()` resolves `{ status, headers, body: data }` — do not go back
+to reading `response.body` or passing Surge's `_respType: 'all'`.
 
-### Proxy Client API Characteristics
-- **HTTP Methods**: Stash natively supports `$httpClient.get/post/put/delete/head/options/patch`. The shared `Env` adapter exposes `get`/`post`, and `Env.post()` dispatches on `opts.method`, so non-GET requests must put the real verb in `opts.method`.
-- **No enumeration**: Can't list all persistent store keys; the script only compares the per-account cookie cache and never needs to enumerate
-- **Async only for HTTP**: Synchronous operations use callbacks, HTTP operations use Promises
-- **Stash differences**: `$persistentStore.read` returns `undefined` for missing keys (Surge returns `null`); request scripts use `require-body` (not `requires-body`).
+**Stash natively supports `$httpClient.get/post/put/delete/head/options/patch`.** `httpRequest()` dispatches on
+`opts.method.toLowerCase()` and calls the matching function directly, so DELETE lands on `$httpClient.delete` and PUT on
+`$httpClient.put`. An unknown verb rejects instead of silently falling back to POST.
 
-### Security Considerations
-- Cookie values contain authentication tokens (`pt_key`, `pt_pin`)
-- Qinglong credentials stored in plaintext in persistent store
-- MITM certificate required - sensitive data intercepted over network
-- Always validate URL schemes to prevent injection
+**JD rotates `pt_key` during app startup.** The app can fire several `startup` calls within ~1s, each carrying a different
+`pt_key`; the earlier one may already be superseded. Every valid capture is written to `jd_cookie_latest_{ptPin}`, and the
+lock holder waits `SYNC_SETTLE_MS` (1.5s), then syncs the **latest stored value**. If another capture lands during the
+sync, it runs one more round. Do not revert to syncing the request's own cookie: that reintroduces stale-token writes.
 
-## Module File Structure
+**All accounts share the name `JD_COOKIE`.** There is no `JD_COOKIE_2`/`_3`. Identity is the `pt_pin` parsed out of the env
+`value` (`extractPtPinFromEnv`).
 
-### sgmodule Format
-```
-#!name=Module Name
-#!desc=Module Description
-#!system=ios
+**Qinglong `DELETE /open/envs` and `PUT /open/envs/enable` require integer arrays**, e.g. `[28, 29]`. String IDs fail with a
+type error. Hence `Number(envId)` in `deleteEnv` and `envIds.map(Number)` in `enableEnvs`.
 
-[Script]
-script_name = type=http-request|generic, pattern=regex, script-path=url, argument=args
+**Enable order is add → enable → delete.** `addEnv` returns the created env data from `POST /open/envs` (the backend
+returns the new `Env[]` with `id`); `addAndEnableEnv` then calls `PUT /open/envs/enable`. If enabling fails, keep the old
+envs and return failure — otherwise the account could be left with only a disabled variable. An existing exact-match env
+that is disabled (`status === 1`) is also enabled.
 
-[MITM]
-hostname = %APPEND% domain.com
+**Sync order is add → enable → delete, and must stay that way.** `handleExistingEnvs` adds and enables the new `JD_COOKIE`
+*before* deleting stale ones. Reversing add/delete reintroduces a window where a killed script leaves the account with zero
+cookies in Qinglong. Follow-on rules: if `addEnv` or the enable call fails, keep the old envs and return early; if `addEnv`
+returns `isDuplicate`, the new value landed on some *other* env row, so skip the cleanup or the account ends up with
+nothing.
 
-[Panel]
-panel_name = script-name=script_name, title="Title", content="Content"
-```
+**Duplicate-value rejection is success.** Adding an env whose value already exists returns `code: 400` with
+`errors[].type === 'unique violation'` on `path: 'value'`. Treat as synced, no user notification.
 
-### Stash Override Format (.stoverride)
+**Cache is written only after a confirmed sync** (`updateCache` runs inside the success branch). The cache stores only the
+cookie value; there is no timestamp and no interval. An unchanged cookie is skipped by design; a changed cookie retries
+automatically because a failed run never updates the cache.
 
-Stash overrides are YAML. Do not use the INI-style sections above:
+**One sync at a time per account.** `acquireSyncLock` / `releaseSyncLock` use `jd_cookie_syncing_{ptPin}` with a
+`SYNC_LOCK_TTL` expiry, released in a `finally`. The persistent store has no atomic compare-and-swap, so this only narrows
+the race from a multi-second network round-trip to a single read+write — it is not a true mutex. The TTL exists because
+Stash can kill the script mid-flight; without it a crashed run would wedge the account forever. The trigger regex matches
+every `/client.action` call (JD app launch fires many concurrently), so this path is exercised constantly.
 
-```yaml
-name: JD Cookie Sync to Qinglong
-arguments-version: 1
-arguments:
-  ql_url:
-    type: input
-    title: 青龙面板地址
-    required: true
+## Runtime constraints
 
-http:
-  mitm:
-    - api.m.jd.com
-  script:
-    - name: jd_cookie_sync
-      match: '^https?://api\.m\.jd\.com/client\.action'
-      type: request
-      require-body: false
-      timeout: 20
-      argument: '{"qlUrl":${args.ql_url|json}}'
+- Persistent store cannot be enumerated. An unchanged cookie is skipped; a changed cookie retries automatically because the
+  cache is written only after a confirmed sync.
+- The entrypoint must terminate with `$done(...)`: `jd_cookie_sync.js` through `$.done({})`, including the `finally` error
+  path.
+- `$argument` exists only when the override configures `argument`; `readArgumentConfig()` guards with `typeof`.
+- Uncaught exceptions terminate the run and are logged by Stash — keep the `try / catch / finally` in the entrypoint.
 
-script-providers:
-  jd_cookie_sync:
-    url: https://raw.githubusercontent.com/Hurpods/jd_surge/main/jd_cookie_sync.js
-    interval: 86400
-```
+## Skip conditions in the main script (do not remove)
 
-An `http.script[].name` must match a key under `script-providers`.
+1. `User-Agent` must match `^(?:JD4iPhone|jdapp;)/i` — filters out browsers and third-party clients. Both prefixes are real
+   JD-app UAs: `JD4iPhone/16.0.0 CFNetwork/...` (native stack, replaces the old `JD4iPhone/167783 (iPhone;...)` form) and
+   `jdapp;iPhone;16.0.0;;;M/5.0;...` (in-app H5 / `pro.m.jd.com`). Dropping the `jdapp;` branch loses roughly a third of
+   the cookie-bearing requests.
+2. Guest cookies rejected: `pt_key` starting with `fake_`, or `pt_pin` equal to `guest`.
+3. Unchanged cookie: `shouldUpdate` compares the captured cookie with `jd_cookie_cache_{ptPin}`. If equal, log
+   `-> Cookie 未变化` and exit without any Qinglong request. A changed cookie or a missing cache syncs immediately.
+   There is no interval and no manual force path — a manually deleted/edited Qinglong env is only rewritten after the
+   cookie changes.
 
-### Pattern Matching
-- Main script triggers on the `api.m.jd.com/client.action` path itself, because JD moved `functionId` from the URL query into the POST body in 2026-09
-- The script then filters by User-Agent (`JD4iPhone` / `jdapp;`) and Cookie presence, reducing unnecessary Qinglong calls
+## Storage keys
 
-## Working with Qinglong API
+Config: `ql_url`, `ql_client_id`, `ql_client_secret`, `jd_strip_app_open`.
+Override arguments are mirrored into these same keys on every run, so a missing or unparsable `$argument` falls back to them.
+Per-account cache: `jd_cookie_cache_{ptPin}` (last synced), `jd_cookie_latest_{ptPin}` (latest captured), `jd_cookie_syncing_{ptPin}` (lock).
 
-### Expected Response Format
-```javascript
-// Success
-{ "code": 200, "data": { "token": "..." } }
-{ "code": 200, "data": [{ "_id": "...", "name": "JD_COOKIE", "value": "..." }] }
+`jd_strip_app_open` is opt-in and defaults to off. Since 2026-09 JD prefixes `pt_key` with `app_open`
+(`app_openAAJqskN7...`). The default keeps the captured value verbatim — it is the exact credential JD's servers just
+accepted; stripping it is only for users whose downstream sign-in scripts only accept the classic `AAJ...` form.
 
-// Failure
-{ "code": 400, "message": "error description" }
-```
+## Conventions
 
-### Environment Variable Structure
-```javascript
-{
-  name: "JD_COOKIE",
-  value: "pt_key=xxx;pt_pin=xxx;",
-  remarks: "Account: {ptPin}" or "Added by Surge at {timestamp}"
-}
-```
-
-### Authentication Flow
-1. GET `/open/auth/token?client_id={id}&client_secret={secret}`
-2. Extract `token` from response
-3. Use `Authorization: Bearer {token}` header for subsequent requests
-4. Token expires - no refresh logic, gets new token each sync
-
-### DELETE API Requirements
-**Critical**: DELETE `/open/envs` expects **integer array**, not string array
-```javascript
-// Correct
-[28, 29, 30]
-
-// Incorrect (will fail with "must be of type object" error)
-["28", "29", "30"]
-```
-
-### Error Handling Patterns
-**Unique Violation Errors**: When adding env vars with duplicate values, API returns:
-```javascript
-{
-  code: 400,
-  message: "Validation error",
-  errors: [{
-    type: "unique violation",
-    path: "value",
-    message: "value must be unique"
-  }]
-}
-```
-- Script detects this error and treats it as success (value already exists correctly)
-- No user notification shown for duplicate value errors (silent handling)
-- Updates cache as if sync succeeded
-
-## Git Workflow
-
-This is a personal fork; changes are not synced back to the original project.
-
-1. Ensure GitHub raw URLs work (`https://raw.githubusercontent.com/Hurpods/jd_surge/main/{file}`)
-2. Module/override installations reference raw GitHub URLs, so changes on `main` take effect on the next refresh
+- Chinese for user-facing strings, log messages, and commit subjects (`fix:` / `feat:` / `refactor:` prefixes, Chinese body).
+- Logs are **one line per request**: `-> <result>` (e.g. `-> Cookie 未变化`, `-> Cookie 同步成功`,
+  `-> pt_key or pt_pin not found`). Use `logResult()`. The adapter prints nothing, so no `$.isMuteLog` / `console.log`
+  muting shim is needed any more — do not reintroduce one.
+- Secrets are masked in any UI output (`maskString`); never log a raw `pt_key`, `client_secret`, or full cookie.
+- API helpers return `{ success, message }` objects rather than throwing; the caller turns the failure into the
+  single result line.
+- User-facing alerts go through `$.msg(title, subtitle, body)` → `$notification.post`.

@@ -1,20 +1,19 @@
 # JD Cookie Sync to Qinglong
 # Stash 覆写文件（Stash 使用 YAML，不是 Surge 的 INI 段格式）
-# https://github.com/Hurpods/jd_surge
+# https://github.com/Hurpods/jd_cookie_sync
 #
 # 安装：Stash -> 配置 -> 覆写 -> 添加覆写，粘贴：
-# https://raw.githubusercontent.com/Hurpods/jd_surge/main/jd_cookie_sync.stoverride
+# https://raw.githubusercontent.com/Hurpods/jd_cookie_sync/main/jd_cookie_sync.stoverride
 #
-# 安装时 Stash 会弹出参数表单，填写青龙地址、Client ID、Client Secret 即可，
-# 无需像 Surge 那样手动执行脚本写 $persistentStore。
+# 安装时 Stash 会弹出参数表单，填写青龙地址、Client ID、Client Secret 即可。
 
 name: JD Cookie Sync to Qinglong
 desc: 自动抓取京东 App Cookie 并同步到青龙面板
 category: 青龙
 author: Hurpods
-homepage: https://github.com/Hurpods/jd_surge
-icon: https://raw.githubusercontent.com/Hurpods/jd_surge/main/assets/jd-logo.jpg
-version: 1.0.0
+homepage: https://github.com/Hurpods/jd_cookie_sync
+icon: https://raw.githubusercontent.com/Hurpods/jd_cookie_sync/main/assets/jd-logo.jpg
+version: 2.0.0
 
 # ============= 覆写参数 =============
 # Stash 会把下面几项渲染成表单，并通过 $argument（JSON 字符串）传给主脚本。
@@ -48,15 +47,19 @@ http:
   script:
     # 京东 2026-09 起把 functionId 从 URL 挪进了 POST 请求体，URL 只剩
     # /client.action?，所以匹配路径本身，由脚本内部用 UA + Cookie 二次过滤。
+    #
+    # timeout 是脚本执行超时（秒），必须大于单次青龙请求的 30 秒超时；
+    # 一轮完整同步最多 5 次串行请求，极端情况下仍可能超时被终止，
+    # 此时青龙侧保持「先加后删」的一致状态，下次抓取会自动重试。
     - name: jd_cookie_sync
       match: '^https?://api\.m\.jd\.com/client\.action'
       type: request
       require-body: false
-      timeout: 20
+      timeout: 120
       # 覆写参数以 JSON 注入脚本；|json 负责给字符串加引号并转义
       argument: '{"qlUrl":${args.ql_url|json},"clientId":${args.ql_client_id|json},"clientSecret":${args.ql_client_secret|json},"stripAppOpen":${args.strip_app_open|json}}'
 
 script-providers:
   jd_cookie_sync:
-    url: https://raw.githubusercontent.com/Hurpods/jd_surge/main/jd_cookie_sync.js
+    url: https://raw.githubusercontent.com/Hurpods/jd_cookie_sync/main/jd_cookie_sync.js
     interval: 86400
