@@ -6,7 +6,10 @@
 const $ = createStashEnv('JD Cookie Sync');
 
 /**
- * 每个请求只输出一行处理结果
+ * 输出一行处理结果。
+ *
+ * 只有产生实际结果的请求才打印：Cookie 未变化、抢锁失败的请求保持静默，
+ * 避免京东 App 启动时几十个并发请求把日志刷满。
  */
 function logResult(message) {
     console.log(`-> ${message}`);
@@ -131,6 +134,9 @@ function validateConfig(config) {
 
 /**
  * 从请求头提取并验证 Cookie
+ *
+ * 失败原因仍保留在 message 里，但主流程不再打印：京东 App 的请求里大量不带
+ * pt_key / pt_pin，静默放过即可。
  */
 function extractCookie(headers, config) {
     const stripAppOpen = !!(config && config.stripAppOpen);
@@ -182,7 +188,8 @@ function getCacheKeys(ptPin) {
     return {
         cookie: `jd_cookie_cache_${ptPin}`,
         latest: `jd_cookie_latest_${ptPin}`,
-        lock: `jd_cookie_syncing_${ptPin}`
+        lock: `jd_cookie_syncing_${ptPin}`,
+        merged: `jd_cookie_merged_${ptPin}`
     };
 }
 
@@ -251,6 +258,30 @@ function acquireSyncLock(ptPin) {
  */
 function releaseSyncLock(ptPin) {
     $.setval('0', getCacheKeys(ptPin).lock);
+}
+
+/**
+ * 记录一次抢锁失败的捕获。
+ *
+ * 抢锁失败的请求已经通过 rememberLatestCookie 写入了最新值，本身不需要打日志；
+ * 这里只累加计数，由持锁者在结束那一轮时汇总成一行，避免并发刷屏。
+ */
+function recordMergedCapture(ptPin) {
+    const key = getCacheKeys(ptPin).merged;
+    const count = parseInt($.getval(key) || '0', 10) || 0;
+    $.setval(String(count + 1), key);
+}
+
+/**
+ * 取走并清零合并计数；持锁者结束时调用
+ */
+function takeMergedCount(ptPin) {
+    const key = getCacheKeys(ptPin).merged;
+    const count = parseInt($.getval(key) || '0', 10) || 0;
+    if (count > 0) {
+        $.setval('0', key);
+    }
+    return count;
 }
 
 // ============= HTTP 请求封装 =============
@@ -618,10 +649,10 @@ async function performSync(cookie, ptPin, config, token) {
 async function syncToQinglong(cookie, ptPin, config = getConfig()) {
     let latest = getLatestCookie(ptPin, cookie);
 
-    // Cookie 没变化时直接跳过，保持青龙现有值
+    // Cookie 没变化时直接跳过，保持青龙现有值。未变化是常态——京东 App 每次启动会打几十个
+    // /client.action 请求，这里静默退出，不打日志、不抢锁、不访问青龙。
     const updateCheck = shouldUpdate(ptPin, latest);
     if (!updateCheck.should) {
-        logResult('Cookie 未变化');
         return;
     }
 
@@ -635,9 +666,15 @@ async function syncToQinglong(cookie, ptPin, config = getConfig()) {
 
     // 抢占同步锁，避免并发触发时互相覆盖/删除对方刚写入的变量
     if (!acquireSyncLock(ptPin)) {
-        logResult('同步进行中，已记录最新 Cookie');
+        // 已有请求在同步：最新 Cookie 已由 rememberLatestCookie 记录，这里只累加计数，
+        // 由持锁者结束那一轮时汇总成一行日志
+        recordMergedCapture(ptPin);
         return;
     }
+
+    // 抢到锁即发「开始」通知。此后每一条退出路径都必须发一条结尾通知，
+    // 保证「有开始必有结尾」——唯一例外是脚本被 Stash 的 120 秒超时强杀。
+    $.msg('JD Cookie Sync', '🔄 同步开始', `账号: ${ptPin}\n正在同步最新 Cookie 到青龙`);
 
     try {
         // 给启动瞬间的 pt_key 轮换留出合并窗口
@@ -645,7 +682,9 @@ async function syncToQinglong(cookie, ptPin, config = getConfig()) {
 
         latest = getLatestCookie(ptPin, cookie);
         if ($.getval(getCacheKeys(ptPin).cookie) === latest) {
-            logResult('Cookie 未变化');
+            // 等待期间已由其它轮次同步完成（或最新值回落到缓存值）
+            logResult('Cookie 已是最新，无需同步');
+            $.msg('JD Cookie Sync', 'ℹ️ 无需更新', `账号: ${ptPin}\n等待期间已由其它请求同步完成，无需重复同步`);
             return;
         }
 
@@ -679,13 +718,20 @@ async function syncToQinglong(cookie, ptPin, config = getConfig()) {
         updateCache(ptPin, latest);
         if (result.noChange) {
             logResult('Cookie 无需更新');
+            $.msg('JD Cookie Sync', 'ℹ️ 无需更新', `账号: ${ptPin}\n青龙里的 Cookie 已是最新值，无需写入新值`);
         } else if (result.isDuplicate) {
             logResult('Cookie 值已存在');
+            $.msg('JD Cookie Sync', 'ℹ️ 值已存在', `账号: ${ptPin}\n该 Cookie 值已被其它环境变量占用，本次未改动任何变量`);
         } else {
             logResult('Cookie 同步成功');
             $.msg('JD Cookie Sync', '✅ 同步成功', `账号: ${ptPin}\n已同步到青龙面板`);
         }
     } finally {
+        // 先取走计数再释放锁：顺序颠倒会丢掉释放前一刻新到的计数
+        const merged = takeMergedCount(ptPin);
+        if (merged > 0) {
+            logResult(`期间合并 ${merged} 次捕获`);
+        }
         releaseSyncLock(ptPin);
     }
 }
@@ -708,11 +754,11 @@ async function syncToQinglong(cookie, ptPin, config = getConfig()) {
         // 覆写参数在 UA 过滤之后读取：非京东 App 请求不会白白解析配置
         const config = getConfig();
 
-        // 提取并验证 Cookie
+        // 提取并验证 Cookie。京东 App 的请求里大量不带 pt_key / pt_pin（埋点、配置、
+        // 资源请求等），这类请求直接静默放过，不打日志。
         const cookieResult = extractCookie(headers, config);
 
         if (!cookieResult.valid) {
-            logResult(cookieResult.message);
             $.done({});
             return;
         }
